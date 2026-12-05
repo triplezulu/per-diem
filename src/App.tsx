@@ -38,7 +38,7 @@ type Location = { country: string; city: string };
 type Rate = { country: string; city?: string | null; full_day_eur: number; eight_plus_eur: number };
 type Employee = { id: string; name: string; basePrimary: Location; baseSecondary: Location };
 type MovementType = "FLIGHT" | "TRV" | "MANUAL";
-type Leg = { id: string; startUtc: string; endUtc: string; from: Location; to: Location; movementType?: MovementType; source?: "ICS" | "MANUAL"; label?: string };
+type Leg = { id: string; startUtc: string; endUtc: string; from: Location; to: Location; movementType?: MovementType; source?: "ICS" | "MANUAL"; label?: string; trvRouteProvided?: boolean; trvDraft?: boolean; trvImportKey?: string; confirmedTrvKey?: string };
 type ParsedIcsEvent = {
   kind: "FLIGHT" | "TRV" | "ON" | "OTHER";
   summary: string;
@@ -332,7 +332,8 @@ function airportLocationFromBlock(block:string, rates:Rate[], fallbackIcao:strin
     .filter(r=>r.country===country && !!r.city && r.city!=="Other")
     .map(r=>String(r.city))
     .sort((a,b)=>b.length-a.length);
-  const matchedCity=cityCandidates.find(c=>hay.includes(c.toLowerCase())) || "";
+  const matchedCity=(fallbackIcao==="EGLL" && country==="United Kingdom" && cityCandidates.includes("London"))
+    ? "London" : cityCandidates.find(c=>hay.includes(c.toLowerCase())) || "";
   // Keep the country for rate fallback. ICAO stays in the event metadata, while city
   // is only set when it can be matched confidently to the per-diem dataset.
   return {country, city:matchedCity};
@@ -434,6 +435,10 @@ function buildLegsFromIcs(events:ParsedIcsEvent[], preferredHome:Location|null){
   }
 
   for(const e of usable.filter(x=>x.kind==="TRV")){
+    if(e.fromIcao && e.toIcao && e.from?.country && e.to?.country){
+      legs.push({id:makeId(),startUtc:e.startUtc,endUtc:e.endUtc,from:{...e.from},to:{...e.to},movementType:"TRV",source:"ICS",label:e.summary,trvRouteProvided:true});
+      continue;
+    }
     const s=new Date(e.startUtc+":00Z").getTime(), en=new Date(e.endUtc+":00Z").getTime();
     const prev=flights.filter(f=>new Date(f.endUtc+":00Z").getTime()<=s && f.to?.country).sort((a,b)=>new Date(b.endUtc+":00Z").getTime()-new Date(a.endUtc+":00Z").getTime())[0];
     const next=flights.filter(f=>new Date(f.startUtc+":00Z").getTime()>=en && f.from?.country).sort((a,b)=>new Date(a.startUtc+":00Z").getTime()-new Date(b.startUtc+":00Z").getTime())[0];
@@ -441,11 +446,9 @@ function buildLegsFromIcs(events:ParsedIcsEvent[], preferredHome:Location|null){
     if(prev && next){ from={...prev.to!}; to={...next.from!}; }
     else if(next && preferredHome){ from={...preferredHome}; to={...next.from!}; }
     else if(prev && preferredHome){ from={...prev.to!}; to={...preferredHome}; }
-    if(from && to){
-      legs.push({id:makeId(),startUtc:e.startUtc,endUtc:e.endUtc,from,to,movementType:"TRV",source:"ICS",label:e.summary});
-    } else {
-      warnings.push(`TRV ${e.startUtc}–${e.endUtc}: route could not be inferred. Add it manually.`);
-    }
+    const unknown={country:"",city:""};
+    legs.push({id:makeId(),startUtc:e.startUtc,endUtc:e.endUtc,from:from??{...unknown},to:to??{...unknown},movementType:"TRV",source:"ICS",label:e.summary});
+    warnings.push(`TRV ${e.startUtc}–${e.endUtc}: confirm the route in Trip Legs before exporting.`);
   }
 
   legs.sort((a,b)=>new Date(a.startUtc+":00Z").getTime()-new Date(b.startUtc+":00Z").getTime());
@@ -463,6 +466,26 @@ function isValidFl3xxFeedUrl(value:string){
 }
 
 function legKey(l:Leg){ return [l.startUtc,l.endUtc,l.from.country,l.from.city,l.to.country,l.to.city,l.movementType||"MANUAL"].join("|"); }
+function needsTrvReview(l:Leg){
+  return l.movementType==="TRV" && (l.trvDraft===true || (l.source==="ICS" && l.trvRouteProvided!==true));
+}
+function trvSourceKey(l:Leg){
+  return l.trvImportKey ?? JSON.stringify([l.startUtc,l.endUtc,(l.label||"").trim().toUpperCase()]);
+}
+function trvHideKey(l:Leg){ return `trv:${trvSourceKey(l)}`; }
+function validTrvReview(l:Leg){
+  return !!l.from.country && !!l.to.country &&
+    new Date(l.endUtc+":00Z").getTime()>new Date(l.startUtc+":00Z").getTime();
+}
+function reviewedTrv(l:Leg):Leg{
+  return {...l,source:"MANUAL",trvDraft:false,
+    confirmedTrvKey:l.source==="ICS"?trvSourceKey(l):l.confirmedTrvKey};
+}
+function activeReportLegs(legs:Leg[], hiddenKeys:string[]){
+  const confirmed=new Set(legs.filter(l=>l.source==="MANUAL" && l.confirmedTrvKey).map(l=>l.confirmedTrvKey));
+  return legs.filter(l=>l.source!=="ICS" || (!hiddenKeys.includes(legKey(l)) &&
+    !(l.movementType==="TRV" && (hiddenKeys.includes(trvHideKey(l)) || confirmed.has(trvSourceKey(l))))));
+}
 function looksLikePlaceholderLeg(l:Leg){ return sameLoc(l.from,l.to) && l.startUtc.endsWith("T00:00") && l.endUtc.endsWith("T23:59"); }
 
 function homeBasesFor(emp: Employee | null): Location[] {
@@ -1137,7 +1160,7 @@ export default function App(){
     try{localStorage.setItem(LS_FL3XX_HIDDEN_KEY,JSON.stringify(keys));}catch{}
   }
   function hideIcsMovement(leg:Leg){
-    const key=legKey(leg);
+    const key=leg.movementType==="TRV"?trvHideKey(leg):legKey(leg);
     if(hiddenIcsKeys.includes(key)) return;
     const next=[...hiddenIcsKeys,key];
     saveHiddenIcsKeys(next);
@@ -1710,12 +1733,24 @@ export default function App(){
         movementType:"TRV",
         source:"MANUAL",
         label:"Manual TRV",
+        trvDraft:true,
       };
 
       return [...prev,manualTrv].sort((a,b)=>new Date(a.startUtc+":00Z").getTime()-new Date(b.startUtc+":00Z").getTime());
     });
 
     setIcsImportStatus("Manual TRV added. Check the pre-filled route and UTC times, then adjust them if necessary.");
+  }
+  function editReportLeg(id:string, update:(l:Leg)=>Leg){
+    setLegs(prev=>prev.map(l=>{
+      if(l.id!==id) return l;
+      const edited=update(l);
+      return l.source==="ICS" && needsTrvReview(l)
+        ? {...edited,trvImportKey:trvSourceKey(l)} : edited;
+    }));
+  }
+  function confirmReportTrv(id:string){
+    setLegs(prev=>prev.map(l=>l.id===id && needsTrvReview(l) && validTrvReview(l)?reviewedTrv(l):l));
   }
   function removeLeg(id:string){
     const target=legs.find(x=>x.id===id);
@@ -1729,7 +1764,7 @@ export default function App(){
 
   const homes=homeBasesFor(selectedEmp);
 
-  const visibleLegs=useMemo(()=>legs.filter(l=>l.source!=="ICS" || !hiddenIcsKeys.includes(legKey(l))),[legs,hiddenIcsKeys]);
+  const visibleLegs=useMemo(()=>activeReportLegs(legs,hiddenIcsKeys),[legs,hiddenIcsKeys]);
   const reportLegs=useMemo(
     ()=>visibleLegs.filter(l=>legOverlapsDateRange(l,fl3xxFromDate,fl3xxToDate)),
     [visibleLegs,fl3xxFromDate,fl3xxToDate]
@@ -1740,7 +1775,12 @@ export default function App(){
     ()=>visibleLegs.filter(l=>l.endUtc.slice(0,10)>=calcContextFrom && l.startUtc.slice(0,10)<=fl3xxToDate),
     [visibleLegs,calcContextFrom,fl3xxToDate]
   );
-  const calcAll=useMemo(()=>buildDailyPerDiems(calcLegs,rates,homes,breakfastByDate),[calcLegs,rates,selectedEmp,breakfastByDate]);
+  const pendingTrv=useMemo(()=>calcLegs.filter(needsTrvReview),[calcLegs]);
+  const needsRouteReview=pendingTrv.length>0;
+  const reportEditLegs=[...pendingTrv.filter(l=>!reportLegs.some(r=>r.id===l.id)),...reportLegs];
+  const exportDisabledReason=!pilotProfileComplete?"Create pilot profile first":
+    needsRouteReview?"Confirm the TRV routes in Trip Legs first.":undefined;
+  const calcAll=useMemo(()=>needsRouteReview?{items:[],warnings:[]}:buildDailyPerDiems(calcLegs,rates,homes,breakfastByDate),[calcLegs,rates,selectedEmp,breakfastByDate,needsRouteReview]);
   const calc=useMemo(()=>({
     items:calcAll.items.filter(it=>it.date>=fl3xxFromDate && it.date<=fl3xxToDate),
     warnings:calcAll.warnings.filter(w=>!w.startsWith("Open trip:")),
@@ -1793,10 +1833,10 @@ export default function App(){
     setOnboardingOpen(true);
   }
 
-  function exportCSV(){if(!requirePilotProfile("exporting CSV"))return;const rows:string[][]=[["date","start_utc","end_utc","from","to","rate_country","rate_city","day_type","away_hours","breakfast","per_diem_eur"]];for(const it of calc.items)rows.push([it.date,it.startUtc,it.endUtc,locLabel(it.from),locLabel(it.to),it.rateLocation.country,it.rateLocation.city,it.dayType,it.awayHours.toFixed(2),it.breakfastApplied?"yes":"no",it.perDiemEUR.toFixed(2)]);const blob=new Blob([toCSV(rows)],{type:"text/csv;charset=utf-8"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`per_diem_${selectedEmp?.id||"EMP"}_${month}.csv`;a.click();URL.revokeObjectURL(url);}
+  function exportCSV(){if(!requirePilotProfile("exporting CSV") || needsRouteReview)return;const rows:string[][]=[["date","start_utc","end_utc","from","to","rate_country","rate_city","day_type","away_hours","breakfast","per_diem_eur"]];for(const it of calc.items)rows.push([it.date,it.startUtc,it.endUtc,locLabel(it.from),locLabel(it.to),it.rateLocation.country,it.rateLocation.city,it.dayType,it.awayHours.toFixed(2),it.breakfastApplied?"yes":"no",it.perDiemEUR.toFixed(2)]);const blob=new Blob([toCSV(rows)],{type:"text/csv;charset=utf-8"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`per_diem_${selectedEmp?.id||"EMP"}_${month}.csv`;a.click();URL.revokeObjectURL(url);}
 
   async function exportPDF(){
-    if(!requirePilotProfile("exporting PDF")) return;
+    if(!requirePilotProfile("exporting PDF") || needsRouteReview) return;
     try{
       // jsPDF is bundled by Vite at build time, so PDF export also works
       // reliably from GitHub Pages instead of depending on a browser-time bare import.
@@ -2246,7 +2286,7 @@ export default function App(){
       </Button>
       <Button variant="outline" onClick={()=>setAdminPanelOpen(v=>!v)}>Fleet Admin</Button>
       <div className="grow"/>
-      <Button variant="outline" title={!pilotProfileComplete?"Create pilot profile first":undefined} disabled={!pilotProfileComplete} onClick={exportCSV}>Export CSV</Button>
+      <Button variant="outline" title={exportDisabledReason} disabled={!!exportDisabledReason} onClick={exportCSV}>Export CSV</Button>
     </div>
 
     {(ratesStatus==="error"||ratesYearMismatch) && <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
@@ -2627,13 +2667,13 @@ export default function App(){
           <Badge className="border-sky-200 bg-sky-50 text-sky-700">{monthFlights} Flight{monthFlights===1?"":"s"}</Badge>
           <Badge className="border-amber-200 bg-amber-50 text-amber-700">{monthTrv} TRV</Badge>
           {monthManual>0&&<Badge className="border-violet-200 bg-violet-50 text-violet-700">{monthManual} Manual</Badge>}
-          <Badge>{calc.items.length} per-diem day{calc.items.length===1?"":"s"}</Badge>
-          <span className="ml-auto font-semibold">€ {totalEUR.toFixed(2)}</span>
-          {tripSummary.open>0
+          <Badge>{needsRouteReview?"TRV review required":`${calc.items.length} per-diem day${calc.items.length===1?"":"s"}`}</Badge>
+          <span className="ml-auto font-semibold">{needsRouteReview?"Pending review":`€ ${totalEUR.toFixed(2)}`}</span>
+          {!needsRouteReview && (tripSummary.open>0
             ? <Badge className="border-amber-300 bg-amber-100 text-amber-800">Open trip — return to home base missing</Badge>
             : tripSummary.closed>0
               ? <Badge className="border-emerald-300 bg-emerald-100 text-emerald-800">Trips closed{tripSummary.lastClosedAt?` · ${locLabel(tripSummary.lastClosedAt)}`:""}</Badge>
-              : <Badge className="text-slate-500">No per-diem trip detected</Badge>}
+              : <Badge className="text-slate-500">No per-diem trip detected</Badge>)}
         </div>
       </CardContent>
     </Card>
@@ -2643,21 +2683,25 @@ export default function App(){
       <div className="rounded-xl border border-amber-100 bg-amber-50/70 px-3 py-2 text-xs text-amber-900">
         Missing proceeding in FL3XX? Use <strong>+ TRV after</strong> on the movement before the missing proceeding. The app pre-fills the most likely route and time; review it before submitting the report.
       </div>
-      {reportLegs.map(leg=>{const invalid=new Date(leg.startUtc+":00Z")>=new Date(leg.endUtc+":00Z");const tone=movementTone(leg.movementType);return <div key={leg.id} className={`grid grid-cols-1 lg:grid-cols-12 gap-2 items-end rounded-2xl border border-slate-200 p-3 ${tone.row}`}> 
-        <div className="lg:col-span-2"><label className="text-xs block">Start UTC</label><input type="datetime-local" step={300} className={`w-full rounded-xl border px-3 py-2 text-sm ${invalid?"border-red-500":""}`} value={leg.startUtc} onChange={e=>setLegs(ls=>ls.map(x=>x.id===leg.id?{...x,startUtc:e.target.value}:x))}/></div>
-        <div className="lg:col-span-2"><label className="text-xs block">End UTC</label><input type="datetime-local" step={300} className={`w-full rounded-xl border px-3 py-2 text-sm ${invalid?"border-red-500":""}`} value={leg.endUtc} onChange={e=>setLegs(ls=>ls.map(x=>x.id===leg.id?{...x,endUtc:e.target.value}:x))}/></div>
-        <div className="lg:col-span-2"><label className="text-xs block">From — Country</label><select className="w-full rounded-xl border px-3 py-2 text-sm" value={leg.from.country} onChange={e=>{const c=e.target.value;setLegs(ls=>ls.map(x=>x.id===leg.id?{...x,from:{country:c,city:cityList(c)[0]||""}}:x));}}>{allCountries.map(c=><option key={c}>{c}</option>)}</select></div>
-        <div className="lg:col-span-1"><label className="text-xs block">From — City</label><select className="w-full rounded-xl border px-3 py-2 text-sm" value={cityToSelectValue(leg.from.city)} onChange={e=>setLegs(ls=>ls.map(x=>x.id===leg.id?{...x,from:{...x.from,city:selectValueToCity(e.target.value)}}:x))}>{["",...cityList(leg.from.country)].map(c=><option key={c||CITY_COUNTRY_ONLY_SENTINEL} value={cityToSelectValue(c)}>{c||"(Country rate)"}</option>)}</select></div>
-        <div className="lg:col-span-2"><label className="text-xs block">To — Country</label><select className="w-full rounded-xl border px-3 py-2 text-sm" value={leg.to.country} onChange={e=>{const c=e.target.value;setLegs(ls=>ls.map(x=>x.id===leg.id?{...x,to:{country:c,city:cityList(c)[0]||""}}:x));}}>{allCountries.map(c=><option key={c}>{c}</option>)}</select></div>
-        <div className="lg:col-span-1"><label className="text-xs block">To — City</label><select className="w-full rounded-xl border px-3 py-2 text-sm" value={cityToSelectValue(leg.to.city)} onChange={e=>setLegs(ls=>ls.map(x=>x.id===leg.id?{...x,to:{...x.to,city:selectValueToCity(e.target.value)}}:x))}>{["",...cityList(leg.to.country)].map(c=><option key={c||CITY_COUNTRY_ONLY_SENTINEL} value={cityToSelectValue(c)}>{c||"(Country rate)"}</option>)}</select></div>
+      {needsRouteReview && <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+        Calculation and export are paused. Check the highlighted TRV routes and UTC times against your actual travel, then confirm each route or hide an incorrect imported duplicate.
+      </div>}
+      {reportEditLegs.map(leg=>{const invalid=new Date(leg.startUtc+":00Z")>=new Date(leg.endUtc+":00Z");const tone=movementTone(leg.movementType);return <div key={leg.id} className={`grid grid-cols-1 lg:grid-cols-12 gap-2 items-end rounded-2xl border border-slate-200 p-3 ${tone.row}`}>
+        <div className="lg:col-span-2"><label className="text-xs block">Start UTC</label><input type="datetime-local" step={300} className={`w-full rounded-xl border px-3 py-2 text-sm ${invalid?"border-red-500":""}`} value={leg.startUtc} onChange={e=>editReportLeg(leg.id,x=>({...x,startUtc:e.target.value}))}/></div>
+        <div className="lg:col-span-2"><label className="text-xs block">End UTC</label><input type="datetime-local" step={300} className={`w-full rounded-xl border px-3 py-2 text-sm ${invalid?"border-red-500":""}`} value={leg.endUtc} onChange={e=>editReportLeg(leg.id,x=>({...x,endUtc:e.target.value}))}/></div>
+        <div className="lg:col-span-2"><label className="text-xs block">From — Country</label><select className="w-full rounded-xl border px-3 py-2 text-sm" value={leg.from.country} onChange={e=>{const c=e.target.value;editReportLeg(leg.id,x=>({...x,from:{country:c,city:""}}));}}>{!leg.from.country && <option value="">Select country</option>}{allCountries.map(c=><option key={c}>{c}</option>)}</select></div>
+        <div className="lg:col-span-1"><label className="text-xs block">From — City</label><select className="w-full rounded-xl border px-3 py-2 text-sm" value={cityToSelectValue(leg.from.city)} onChange={e=>editReportLeg(leg.id,x=>({...x,from:{...x.from,city:selectValueToCity(e.target.value)}}))}>{["",...cityList(leg.from.country)].map(c=><option key={c||CITY_COUNTRY_ONLY_SENTINEL} value={cityToSelectValue(c)}>{c||"(Country rate)"}</option>)}</select></div>
+        <div className="lg:col-span-2"><label className="text-xs block">To — Country</label><select className="w-full rounded-xl border px-3 py-2 text-sm" value={leg.to.country} onChange={e=>{const c=e.target.value;editReportLeg(leg.id,x=>({...x,to:{country:c,city:""}}));}}>{!leg.to.country && <option value="">Select country</option>}{allCountries.map(c=><option key={c}>{c}</option>)}</select></div>
+        <div className="lg:col-span-1"><label className="text-xs block">To — City</label><select className="w-full rounded-xl border px-3 py-2 text-sm" value={cityToSelectValue(leg.to.city)} onChange={e=>editReportLeg(leg.id,x=>({...x,to:{...x.to,city:selectValueToCity(e.target.value)}}))}>{["",...cityList(leg.to.country)].map(c=><option key={c||CITY_COUNTRY_ONLY_SENTINEL} value={cityToSelectValue(c)}>{c||"(Country rate)"}</option>)}</select></div>
         <div className="lg:col-span-2 flex flex-wrap items-center justify-end gap-2">
           {leg.movementType&&<Badge className={tone.badge}>{leg.movementType}</Badge>}
+          {needsTrvReview(leg) && <Button variant="secondary" disabled={!validTrvReview(leg)} onClick={()=>confirmReportTrv(leg.id)}>Confirm route</Button>}
           {invalid&&<span className="text-xs text-red-600">Start must be earlier than End</span>}
           <Button variant="secondary" className="gap-1" onClick={()=>addMissingTrvAfter(leg.id)}>+ TRV after</Button>
           <Button variant="outline" className="gap-2" onClick={()=>removeLeg(leg.id)}>{leg.source==="ICS" ? <>Hide from report</> : <><IconTrash className="h-4 w-4"/> Remove</>}</Button>
         </div>
       </div>})}
-      {!reportLegs.length && <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-6 text-center text-sm text-slate-500">
+      {!reportEditLegs.length && <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-6 text-center text-sm text-slate-500">
         No movements stored for {fl3xxFromDate} → {fl3xxToDate}.
       </div>}
       </CardContent>
@@ -2687,9 +2731,9 @@ export default function App(){
       <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-end">
         <div className="rounded-xl border px-3 py-2 bg-neutral-50 text-sm">
           <span className="mr-2 font-medium">Total per-diem:</span>
-          <span className="font-semibold">€ {totalEUR.toFixed(2)}</span>
+          <span className="font-semibold">{needsRouteReview?"Pending TRV review":`€ ${totalEUR.toFixed(2)}`}</span>
         </div>
-        <Button className="gap-2" title={!pilotProfileComplete?"Create pilot profile first":undefined} disabled={!pilotProfileComplete} onClick={exportPDF}>
+        <Button className="gap-2" title={exportDisabledReason} disabled={!!exportDisabledReason} onClick={exportPDF}>
           Export PDF
         </Button>
       </div>
